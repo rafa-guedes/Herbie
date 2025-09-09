@@ -13,7 +13,9 @@ import json
 import logging
 import os
 import subprocess
-import urllib.request
+import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 import warnings
 from datetime import datetime, timedelta
 from io import StringIO
@@ -818,6 +820,106 @@ class Herbie:
             df = df.loc[logic]
         return df
 
+    def _download(
+        self,
+        url: str,
+        outFile: Path,
+        reporthook=None,
+        chunk_size: int = 8192,
+        max_retries: int = None,
+        base_delay: float = None,
+        max_delay: float = None,
+    ):
+        """
+        Download file using requests with built-in retry mechanism.
+
+        Parameters
+        ----------
+        url : str
+            URL to download from
+        outFile : Path
+            Local file path to save to
+        reporthook : callable, optional
+            Progress reporting function (compatible with urllib format)
+        chunk_size : int
+            Size of chunks to download (default: 8192 bytes)
+        max_retries : int, optional
+            Maximum number of retry attempts (uses config default if None)
+        base_delay : float, optional
+            Base delay between retries in seconds (uses config default if None)
+        max_delay : float, optional
+            Maximum delay between retries in seconds (uses config default if None)
+        """
+
+        # Use configuration defaults if not specified
+        if max_retries is None:
+            max_retries = config["default"].get("max_retries", 3)
+        if base_delay is None:
+            base_delay = config["default"].get("retry_base_delay", 1.0)
+        if max_delay is None:
+            max_delay = config["default"].get("retry_max_delay", 60.0)
+
+        # Configure retry strategy with urllib3.Retry (much cleaner!)
+        retry_strategy = Retry(
+            total=max_retries,
+            status_forcelist=[429, 500, 502, 503, 504],  # HTTP status codes to retry
+            backoff_factor=base_delay,  # Exponential backoff: base_delay * (2 ^ retry_count)
+            backoff_max=max_delay,      # Cap the backoff delay
+            raise_on_status=False,      # Don't raise on HTTP errors, let us handle them
+        )
+
+        # Configure session with retry adapter
+        session = requests.Session()
+        adapter = HTTPAdapter(max_retries=retry_strategy)
+        session.mount("http://", adapter)
+        session.mount("https://", adapter)
+
+        session.headers.update({
+            'User-Agent': f'Herbie/{getattr(self, "__version__", "unknown")} (https://github.com/blaylockbk/Herbie)'
+        })
+
+        try:
+            log.debug(f"Starting download from {url}")
+
+            # Make request with streaming and timeouts
+            response = session.get(
+                url,
+                stream=True,
+                timeout=(30, 300),  # (connect_timeout, read_timeout)
+                allow_redirects=True
+            )
+            response.raise_for_status()
+
+            # Get total file size for progress reporting
+            total_size = int(response.headers.get('content-length', 0))
+
+            # Download with progress reporting
+            downloaded = 0
+            chunk_num = 0
+
+            with open(outFile, 'wb') as f:
+                for chunk in response.iter_content(chunk_size=chunk_size):
+                    if chunk:  # Filter out keep-alive chunks
+                        f.write(chunk)
+                        downloaded += len(chunk)
+
+                        # Call progress hook if provided (urllib-compatible format)
+                        if reporthook and total_size > 0:
+                            chunk_num += 1
+                            reporthook(chunk_num, chunk_size, total_size)
+
+            if total_size > 0:
+                size_mb = total_size / (1024 * 1024)
+                log.info(f"Downloaded {size_mb:.1f} MB from {url}")
+            else:
+                log.info(f"Downloaded file from {url}")
+
+        except Exception as e:
+            log.error(f"Download failed: {e}")
+            raise
+        finally:
+            session.close()
+
     def download(
         self,
         search: Optional[str] = None,
@@ -1038,8 +1140,8 @@ class Herbie:
         # Do the Download
         # ===============
         if search in [None, ":"] or self.idx is None:
-            # Download the full file from remote source
-            urllib.request.urlretrieve(self.grib, outFile, _reporthook)
+            # Download the full file from remote source with retry mechanism
+            self._download(self.grib, outFile, _reporthook)
 
             original_source = self.grib
 

@@ -98,6 +98,11 @@ save_dir = "{_save_dir}"
 overwrite = false
 verbose = true
 
+# Download retry configuration
+max_retries = 3
+retry_base_delay = 1.0
+retry_max_delay = 60.0
+
 # =============================================================================
 # You can set the priority order for checking data sources.
 # If you don't specify a default priority, Herbie will check each source in the

@@ -281,7 +281,7 @@ class FastHerbie:
 
         if max_threads:
             ###########################
-            # Multithread the downloads
+            # Multithread the downloads with improved error handling
             # ! Only works sometimes
             # ! I get this error: "'EntryPoint' object has no attribute '_key'""
 
@@ -293,8 +293,20 @@ class FastHerbie:
                     exe.submit(H.xarray, **xarray_kwargs) for H in self.file_exists
                 ]
 
-                # Return list of Herbie objects in order completed
-                ds_list = [future.result() for future in as_completed(futures)]
+                # Return list of Herbie objects, handling failures gracefully
+                ds_list = []
+                failed_count = 0
+                for future in as_completed(futures):
+                    try:
+                        result = future.result()
+                        ds_list.append(result)
+                    except Exception as e:
+                        failed_count += 1
+                        log.error(f"Failed to download/process file: {e}")
+                        # Continue processing other files instead of failing completely
+
+                if failed_count > 0:
+                    log.warning(f"⚠️  {failed_count} files failed to download. Continuing with {len(ds_list)} successful downloads.")
 
         else:
             ds_list = [H.xarray(**xarray_kwargs) for H in self.file_exists]
