@@ -859,13 +859,13 @@ class Herbie:
         if max_delay is None:
             max_delay = config["default"].get("retry_max_delay", 60.0)
 
-        # Configure retry strategy with urllib3.Retry (much cleaner!)
+        # Configure retry strategy
         retry_strategy = Retry(
             total=max_retries,
-            status_forcelist=[429, 500, 502, 503, 504],  # HTTP status codes to retry
-            backoff_factor=base_delay,  # Exponential backoff: base_delay * (2 ^ retry_count)
-            backoff_max=max_delay,      # Cap the backoff delay
-            raise_on_status=False,      # Don't raise on HTTP errors, let us handle them
+            status_forcelist=[429, 500, 502, 503, 504],
+            backoff_factor=base_delay,
+            backoff_max=max_delay,
+            raise_on_status=False,
         )
 
         # Configure session with retry adapter
