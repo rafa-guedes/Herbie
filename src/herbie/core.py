@@ -12,10 +12,14 @@ import itertools
 import json
 import logging
 import os
+import socket
 import subprocess
-import requests
 from requests.adapters import HTTPAdapter
+from requests.exceptions import ConnectionError, ChunkedEncodingError
+from urllib3.exceptions import ProtocolError
 from urllib3.util.retry import Retry
+
+import time
 import warnings
 from datetime import datetime, timedelta
 from io import StringIO
@@ -850,7 +854,6 @@ class Herbie:
         max_delay : float, optional
             Maximum delay between retries in seconds (uses config default if None)
         """
-
         # Use configuration defaults if not specified
         if max_retries is None:
             max_retries = config["default"].get("max_retries", 3)
@@ -859,7 +862,7 @@ class Herbie:
         if max_delay is None:
             max_delay = config["default"].get("retry_max_delay", 60.0)
 
-        # Configure retry strategy
+        # Configure retry strategy for HTTP-level retries
         retry_strategy = Retry(
             total=max_retries,
             status_forcelist=[429, 500, 502, 503, 504],
@@ -868,57 +871,87 @@ class Herbie:
             raise_on_status=False,
         )
 
-        # Configure session with retry adapter
-        session = requests.Session()
-        adapter = HTTPAdapter(max_retries=retry_strategy)
-        session.mount("http://", adapter)
-        session.mount("https://", adapter)
+        # Manual retry loop for connection-level errors
+        for attempt in range(max_retries + 1):
+            session = None
+            try:
+                # Configure session with retry adapter
+                session = requests.Session()
+                adapter = HTTPAdapter(max_retries=retry_strategy)
+                session.mount("http://", adapter)
+                session.mount("https://", adapter)
 
-        session.headers.update({
-            'User-Agent': f'Herbie/{getattr(self, "__version__", "unknown")} (https://github.com/blaylockbk/Herbie)'
-        })
+                session.headers.update({
+                    'User-Agent': f'Herbie/{getattr(self, "__version__", "unknown")} (https://github.com/blaylockbk/Herbie)'
+                })
 
-        try:
-            log.debug(f"Starting download from {url}")
+                log.debug(f"Starting download from {url} (attempt {attempt + 1}/{max_retries + 1})")
 
-            # Make request with streaming and timeouts
-            response = session.get(
-                url,
-                stream=True,
-                timeout=(30, 300),  # (connect_timeout, read_timeout)
-                allow_redirects=True
-            )
-            response.raise_for_status()
+                # Make request with streaming and timeouts
+                response = session.get(
+                    url,
+                    stream=True,
+                    timeout=(30, 300),  # (connect_timeout, read_timeout)
+                    allow_redirects=True
+                )
+                response.raise_for_status()
 
-            # Get total file size for progress reporting
-            total_size = int(response.headers.get('content-length', 0))
+                # Get total file size for progress reporting
+                total_size = int(response.headers.get('content-length', 0))
 
-            # Download with progress reporting
-            downloaded = 0
-            chunk_num = 0
+                # Download with progress reporting
+                downloaded = 0
+                chunk_num = 0
 
-            with open(outFile, 'wb') as f:
-                for chunk in response.iter_content(chunk_size=chunk_size):
-                    if chunk:  # Filter out keep-alive chunks
-                        f.write(chunk)
-                        downloaded += len(chunk)
+                with open(outFile, 'wb') as f:
+                    for chunk in response.iter_content(chunk_size=chunk_size):
+                        if chunk:  # Filter out keep-alive chunks
+                            f.write(chunk)
+                            downloaded += len(chunk)
 
-                        # Call progress hook if provided (urllib-compatible format)
-                        if reporthook and total_size > 0:
-                            chunk_num += 1
-                            reporthook(chunk_num, chunk_size, total_size)
+                            # Call progress hook if provided (urllib-compatible format)
+                            if reporthook and total_size > 0:
+                                chunk_num += 1
+                                reporthook(chunk_num, chunk_size, total_size)
 
-            if total_size > 0:
-                size_mb = total_size / (1024 * 1024)
-                log.info(f"Downloaded {size_mb:.1f} MB from {url}")
-            else:
-                log.info(f"Downloaded file from {url}")
+                if total_size > 0:
+                    size_mb = total_size / (1024 * 1024)
+                    log.info(f"Downloaded {size_mb:.1f} MB from {url}")
+                else:
+                    log.info(f"Downloaded file from {url}")
 
-        except Exception as e:
-            log.error(f"Download failed: {e}")
-            raise
-        finally:
-            session.close()
+                # Success - break out of retry loop
+                break
+
+            except (ConnectionError, ChunkedEncodingError, ProtocolError, 
+                    socket.error, OSError) as e:
+                # These are connection-level errors that should be retried
+                error_msg = str(e)
+
+                if attempt < max_retries:
+                    # Calculate exponential backoff delay
+                    delay = min(base_delay * (2 ** attempt), max_delay)
+                    log.warning(f"Connection error on attempt {attempt + 1}: {error_msg}. "
+                              f"Retrying in {delay:.1f} seconds...")
+                    time.sleep(delay)
+
+                    # Clean up partial file if it exists
+                    if outFile.exists():
+                        try:
+                            outFile.unlink()
+                        except Exception:
+                            pass
+                else:
+                    log.error(f"Download failed after {max_retries + 1} attempts: {error_msg}")
+                    raise
+
+            except Exception as e:
+                # For other exceptions (HTTP errors, etc.), don't retry
+                log.error(f"Download failed: {e}")
+                raise
+            finally:
+                if session:
+                    session.close()
 
     def download(
         self,
